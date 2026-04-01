@@ -34,6 +34,7 @@ logging.basicConfig(level=logging.ERROR)
 
 
 import argparse
+import re
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--model_name", type=str, default="meta-llama/Llama-3.2-1B")
@@ -42,9 +43,35 @@ parser.add_argument("--micro_batch_size", type=int, default=4)
 parser.add_argument("--pp_size", type=int, default=2)
 parser.add_argument("--tp_size", type=int, default=2)
 parser.add_argument("--dp_size", type=int, default=2)
+parser.add_argument("--pp-partition", type=str, default=None,
+    help="Custom PP stage partition e.g. '3-7-3-7': number of ops/layers per stage "
+         "(excluding embedding/lm_head). Each value must be >= 1, count must equal pp_size, "
+         "sum must equal partitionable operation count.")
 parser.add_argument("--run_id", type=str)
 parser.add_argument("--llama_access_token", type=str, required=True)
 args, unknown = parser.parse_known_args()
+
+
+def parse_pp_partition(partition_str):
+    if not re.match(r'^\d+(-\d+)*$', partition_str):
+        print(f"ERROR: Invalid --pp-partition format: '{partition_str}'. Expected format like '3-7-3-7'.")
+        sys.exit(1)
+    return [int(x) for x in partition_str.split("-")]
+
+
+def validate_pp_partition(parts, pp_size):
+    if len(parts) != pp_size:
+        print(f"ERROR: Invalid --pp-partition: expected {pp_size} entries for pp_size={pp_size}, got {len(parts)}.")
+        sys.exit(1)
+    if any(v < 1 for v in parts):
+        print(f"ERROR: Invalid --pp-partition: all stage values must be >= 1. Got {parts}.")
+        sys.exit(1)
+
+
+model_partition = None
+if args.pp_partition is not None:
+    model_partition = parse_pp_partition(args.pp_partition)
+    validate_pp_partition(model_partition, args.pp_size)
 
 RESULT_DIR = "results"
 os.makedirs(RESULT_DIR, exist_ok=True)
@@ -163,7 +190,7 @@ try:
                 print('Total parameters in model: {:,}'.format(get_total_params(model)))
 
             #optimus_p = Optimus_p(model, micro_batch_size, use_gpu=True, tp_size=2, activation_ckpt=True, force_free_mem=True, display_mem=True, swap_opt_in_fwdbwd=True, swap_model_in_optstep=True, ir_analyze=IR_Anal.PARALLEL) ## IR_Anal.PARALLEL
-            optimus_p = Optimus_p(model, micro_batch_size, use_gpu=True, pp_size=args.pp_size, tp_size=args.tp_size, dp_size=args.dp_size, activation_ckpt=False, force_free_mem=True, display_mem=True, swap_opt_in_fwdbwd=False, swap_model_in_optstep=False, ir_analyze=IR_Anal.PARALLEL, pre_barrier=group_gloo) ## IR_Anal.PARALLEL
+            optimus_p = Optimus_p(model, micro_batch_size, use_gpu=True, pp_size=args.pp_size, tp_size=args.tp_size, dp_size=args.dp_size, activation_ckpt=False, force_free_mem=True, display_mem=True, swap_opt_in_fwdbwd=False, swap_model_in_optstep=False, ir_analyze=IR_Anal.PARALLEL, pre_barrier=group_gloo, model_partition=model_partition) ## IR_Anal.PARALLEL
             #optimus_p = Optimus_p(model, micro_batch_size, use_gpu=True, dp_size=2, activation_ckpt=False, force_free_mem=True, display_mem=True, swap_opt_in_fwdbwd=True, swap_model_in_optstep=True, ir_analyze=IR_Anal.PARALLEL, pre_barrier=group_gloo) ## IR_Anal.PARALLEL
             print(f" rank={optimus_p.get_rank()} ...")
 

@@ -335,7 +335,7 @@ def print_cpu_memory_usage(str, print_flag = False):
 
 class Optimus_p:
 
-    def __init__(self, module:nn.Module, mbsize, use_gpu=False, pp_size=1, dp_size=1, tp_size=1, preserve_output=False, activation_ckpt=False, force_free_mem=False, display_mem=False, swap_opt_in_fwdbwd=False, swap_model_in_optstep=False, ir_analyze: IR_Anal = IR_Anal.PARALLEL, use_padding=True, pre_barrier=None, checkpoint=False, ckpt_dir_postfix: Optional[str]= None, prt_shape=False, swap_use_disk=False):
+    def __init__(self, module:nn.Module, mbsize, use_gpu=False, pp_size=1, dp_size=1, tp_size=1, preserve_output=False, activation_ckpt=False, force_free_mem=False, display_mem=False, swap_opt_in_fwdbwd=False, swap_model_in_optstep=False, ir_analyze: IR_Anal = IR_Anal.PARALLEL, use_padding=True, pre_barrier=None, checkpoint=False, ckpt_dir_postfix: Optional[str]= None, prt_shape=False, swap_use_disk=False, model_partition=None):
 
         #self.model_ir = []
         self.mbsize = mbsize
@@ -366,6 +366,12 @@ class Optimus_p:
             pp_size = world_size // tp_size // dp_size
 
         assert pp_size >= 1 and world_size == pp_size * dp_size * tp_size, f"world size({world_size}) == pp_size({pp_size}) * dp_size({dp_size}) * tp_size({tp_size})"
+
+        if model_partition is not None:
+            assert len(model_partition) == pp_size, \
+                f"model_partition length({len(model_partition)}) must equal pp_size({pp_size})"
+            if rank == 0:
+                print(f"> PP Partition (user-specified): {model_partition}")
 
         if tp_size > 1:
             assert "llama" in  module.__class__.__name__.lower(), f"Tensor parallel (size={tp_size}) is only supported for Llama models."
@@ -429,7 +435,7 @@ class Optimus_p:
 
                     self.model_type = self.ir.retrieve_IR(module)
                     #self.ir.split_IR(module, "simple", num_stage=self.tpl.get_num_stage())
-                    self.ir.split_IR(module, split_method, num_stage=self.tpl.get_num_stage())
+                    self.ir.split_IR(module, split_method, num_stage=self.tpl.get_num_stage(), model_partition=model_partition)
 
                     self.ir.setup_submod(self.tpl.stage, rank) # setup name, submod, node
                     self.ir.build_getitem_dic()
@@ -473,7 +479,7 @@ class Optimus_p:
 
             self.model_type = self.ir.retrieve_IR(module)
             #self.ir.split_IR(module, "simple", num_stage=self.tpl.get_num_stage())
-            self.ir.split_IR(module, split_method, num_stage=self.tpl.get_num_stage())
+            self.ir.split_IR(module, split_method, num_stage=self.tpl.get_num_stage(), model_partition=model_partition)
 
             self.ir.setup_submod(self.tpl.stage, rank) # setup name, submod, node
             self.ir.build_getitem_dic()

@@ -133,7 +133,7 @@ class IR(object):
             sys.exit(1)
 
 
-    def split_IR(self, model: nn.Module, method, num_stage):
+    def split_IR(self, model: nn.Module, method, num_stage, model_partition=None):
 
         if method not in [ "simple", "llama-tp-split", ]:
             print(f"Not supported split method!")
@@ -147,10 +147,10 @@ class IR(object):
         #    print(f">> ------------------------------------------------------------")
 
         if method == "simple":
-            submods = self.simple_split(model, num_stage)
+            submods = self.simple_split(model, num_stage, model_partition=model_partition)
 
         elif method == "llama-tp-split":
-            submods = self.llama_tp_split(model, num_stage)
+            submods = self.llama_tp_split(model, num_stage, model_partition=model_partition)
 
         # TODO: add new split method
         #elif method == ...
@@ -168,16 +168,52 @@ class IR(object):
             print(f">> ------------------------------------------------------------")
 
 
-    def simple_split(self, module, num_stage):
+    def simple_split(self, module, num_stage, model_partition=None):
         length = self.gm.graph.nodes.__len__()
 
         modcnt = 0
         for n in self.gm.graph.nodes:
             if n.op == 'call_module':
                 modcnt = modcnt + 1
-        
-        segment = modcnt // num_stage
-        print(f"length:{length}, modcnt:{modcnt}, num_stage:{num_stage}, segment:{segment}")
+
+        if model_partition is not None:
+            # Count embedding and lm_head ops to exclude from partition validation
+            embed_count = 0
+            lm_head_count = 0
+            for n in self.gm.graph.nodes:
+                if n.op == 'call_module':
+                    target = str(n.target)
+                    target_leaf = target.split('.')[-1]
+                    if target_leaf.startswith('embed'):
+                        embed_count += 1
+                    elif 'lm_head' in target:
+                        lm_head_count += 1
+
+            num_partition_ops = modcnt - embed_count - lm_head_count
+
+            assert len(model_partition) == num_stage, \
+                f"Invalid --pp-partition: expected {num_stage} entries for pp_size={num_stage}, got {len(model_partition)}."
+            assert all(v >= 1 for v in model_partition), \
+                f"Invalid --pp-partition: all stage values must be >= 1. Got {model_partition}."
+            assert sum(model_partition) == num_partition_ops, \
+                f"Invalid --pp-partition: sum(partition)={sum(model_partition)}, " \
+                f"but partitionable ops(excluding embedding/lm_head)={num_partition_ops}."
+
+            # Fold embedding into first stage, lm_head into last stage
+            segments = list(model_partition)
+            segments[0] += embed_count
+            segments[-1] += lm_head_count
+
+            if int(os.environ["RANK"]) == 0:
+                print(f"[pp-partition] user partition: {model_partition}")
+                print(f"[pp-partition] total ops: {modcnt}, embed_ops: {embed_count}, "
+                      f"lm_head_ops: {lm_head_count}, partitionable_ops: {num_partition_ops}")
+                print(f"[pp-partition] effective segments (including embed/lm_head): {segments}")
+        else:
+            segment = modcnt // num_stage
+            segments = [segment] * num_stage
+
+        print(f"length:{length}, modcnt:{modcnt}, num_stage:{num_stage}, segments:{segments}")
 
 
         ## simple assert
@@ -214,18 +250,21 @@ class IR(object):
             
 
         k, cnt = 0, 0
+        current_segment = segments[k]
         for n in self.gm.graph.nodes:
             if n.op == 'call_module':
                 cnt = cnt + 1
-        
-            if cnt == segment:
+
+            if cnt == current_segment:
                 self.metadata_range.append((k, n.name))
                 k = k + 1
                 cnt = 0
-        
+                if k < num_stage:
+                    current_segment = segments[k]
+
             if k > num_stage - 1:
                 break
-        
+
         if len(self.metadata_range) <  num_stage:
             self.metadata_range.append((k, n.name))
 
@@ -320,7 +359,7 @@ class IR(object):
         return submodules
 
 
-    def llama_tp_split(self, module, num_stage):
+    def llama_tp_split(self, module, num_stage, model_partition=None):
 
         assert module.__class__.__name__.startswith("Llama")
 
@@ -331,16 +370,36 @@ class IR(object):
 
         assert num_layers >= num_stage, f"# of layers[{num_layers}] is smaller than # of stages:{num_stage}"
 
-        layers_per_stage = [ (i * num_blocks) // num_stage for i in range(num_stage + 1) ]
+        if model_partition is not None:
+            assert len(model_partition) == num_stage, \
+                f"Invalid --pp-partition: expected {num_stage} entries for pp_size={num_stage}, got {len(model_partition)}."
+            assert all(v >= 1 for v in model_partition), \
+                f"Invalid --pp-partition: all stage values must be >= 1. Got {model_partition}."
+            assert sum(model_partition) == num_layers, \
+                f"Invalid --pp-partition: sum(partition)={sum(model_partition)}, " \
+                f"but partitionable ops(excluding embedding/lm_head)={num_layers}."
+            boundaries = [0]
+            for count in model_partition:
+                boundaries.append(boundaries[-1] + count)
+            layers_per_stage = boundaries
+            stage_layers = [list(range(boundaries[i], boundaries[i + 1])) for i in range(num_stage)]
+        else:
+            layers_per_stage = [ (i * num_blocks) // num_stage for i in range(num_stage + 1) ]
 
-        stage_layers = [ list(range(layers_per_stage[i], layers_per_stage[i + 1])) for i in range(num_stage) ]
-        if num_stage > 2:
-            #if len(stage_layers[-1]) > len(stage_layers[-2]):
-            if len(stage_layers[-1]) > len(stage_layers[-2]) and stage_layers[-1][0] != last_layer:
-                stage_layers[-2] = stage_layers[-2] + [stage_layers[-1][0]]
-                stage_layers[-1] = stage_layers[-1][1:]
+            stage_layers = [ list(range(layers_per_stage[i], layers_per_stage[i + 1])) for i in range(num_stage) ]
+            if num_stage > 2:
+                #if len(stage_layers[-1]) > len(stage_layers[-2]):
+                if len(stage_layers[-1]) > len(stage_layers[-2]) and stage_layers[-1][0] != last_layer:
+                    stage_layers[-2] = stage_layers[-2] + [stage_layers[-1][0]]
+                    stage_layers[-1] = stage_layers[-1][1:]
 
         if self.optimus.is_first_stage():
+            if model_partition is not None:
+                print(f"[pp-partition] user partition: {model_partition}")
+                print(f"[pp-partition] total layers: {num_layers} (excluding embedding/lm_head)")
+                for i in range(num_stage):
+                    print(f"[pp-partition] stage {i}: {len(stage_layers[i])} layers, "
+                          f"range [{stage_layers[i][0]}-{stage_layers[i][-1]}]")
             print(f" num_stage: {num_stage}")
             print(f" num_blocks = {num_blocks}")
             print(f" layers_per_stage = {layers_per_stage}")
