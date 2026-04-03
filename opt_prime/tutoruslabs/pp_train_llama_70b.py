@@ -121,7 +121,7 @@ world_size = int(os.environ['WORLD_SIZE'])
 local_world_size = int(os.environ['LOCAL_WORLD_SIZE'])
 master_addr = os.getenv("MASTER_ADDR")
 master_port = os.getenv("MASTER_PORT")
-
+num_mb = int(args.global_batch_size / (args.dp_size * args.micro_batch_size))
 
 init_method = "tcp://" + str(master_addr) + ":" + str(master_port)
 print(f"rank:{rank}, world_size:{world_size}, init_method:{init_method}, local_world_size:{local_world_size}, local_rank:{local_rank}")
@@ -190,7 +190,7 @@ try:
                 print('Total parameters in model: {:,}'.format(get_total_params(model)))
 
             #optimus_p = Optimus_p(model, micro_batch_size, use_gpu=True, tp_size=2, activation_ckpt=True, force_free_mem=True, display_mem=True, swap_opt_in_fwdbwd=True, swap_model_in_optstep=True, ir_analyze=IR_Anal.PARALLEL) ## IR_Anal.PARALLEL
-            optimus_p = Optimus_p(model, micro_batch_size, use_gpu=True, pp_size=args.pp_size, tp_size=args.tp_size, dp_size=args.dp_size, activation_ckpt=False, force_free_mem=True, display_mem=True, swap_opt_in_fwdbwd=False, swap_model_in_optstep=False, ir_analyze=IR_Anal.PARALLEL, pre_barrier=group_gloo, model_partition=model_partition) ## IR_Anal.PARALLEL
+            optimus_p = Optimus_p(model, num_mb, use_gpu=True, pp_size=args.pp_size, tp_size=args.tp_size, dp_size=args.dp_size, activation_ckpt=False, force_free_mem=True, display_mem=True, swap_opt_in_fwdbwd=False, swap_model_in_optstep=False, ir_analyze=IR_Anal.PARALLEL, pre_barrier=group_gloo, model_partition=model_partition) ## IR_Anal.PARALLEL
             #optimus_p = Optimus_p(model, micro_batch_size, use_gpu=True, dp_size=2, activation_ckpt=False, force_free_mem=True, display_mem=True, swap_opt_in_fwdbwd=True, swap_model_in_optstep=True, ir_analyze=IR_Anal.PARALLEL, pre_barrier=group_gloo) ## IR_Anal.PARALLEL
             print(f" rank={optimus_p.get_rank()} ...")
 
